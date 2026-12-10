@@ -34,8 +34,11 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
+      # 本仓库是 git sha256 对象格式（extensions.objectformat=sha256）。
+      # actions/checkout 直到 v6.0.3 才修好 SHA-256 仓库的 init，v5 及更早会报
+      # "couldn't find remote ref <sha>"。不要降级到 v5/v4。
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
 
       # 故意不传 registry-url：那样 setup-node 会写一行空的
       # _authToken=${NODE_AUTH_TOKEN}，有几率让 npm 跳过 OIDC 直接报 ENEEDAUTH。
