@@ -43,15 +43,21 @@ jobs:
   deprecate-stub:
     if: github.event_name == 'workflow_dispatch' && inputs.deprecate_stage_stub
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # OIDC 换 npm 凭据；缺这行会报 ENEEDAUTH
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: '22.x'
           registry-url: 'https://registry.npmjs.org'
+      # npm deprecate 需要 npm >= 11.5.1 才能走 OIDC（Node 22 自带 npm 10）
+      - name: Ensure npm supports OIDC
+        run: |
+          npm install -g npm@latest
+          npm --version
       - name: Deprecate 0.0.0-stage
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           pkg=$(node -p "require('./package.json').name")
           latest=$(node -p "require('./package.json').version")
@@ -62,6 +68,8 @@ jobs:
             exit 1
           fi
 
+          # 走 OIDC 信任发布（本仓库已验证可用）。注意：不要设置 NODE_AUTH_TOKEN，
+          # 否则 npm 会优先用 token 而跳过 OIDC。
           npm deprecate "$pkg@0.0.0-stage" \
             "占位版本，由 npm 分阶段发布自动生成，无任何代码。请安装正式版本，例如 $pkg@$latest。"
 
