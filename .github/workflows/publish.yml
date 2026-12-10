@@ -1,12 +1,15 @@
 name: Publish to npm
 
 # 打 tag（v1.2.3 / 1.2.3）即自动校验 + 测试 + 发布到 npm。
-# 认证走 npm Trusted Publishing (OIDC)：不需要 NPM_TOKEN 这个 secret。
-#   前提：在 npmjs.com 该包的 Settings → Trusted Publisher 里配置
-#         Organization or user : TwotwoPiggy
-#         Repository            : dsh-tool-systemone
-#         Workflow filename     : publish.yml
-#         Environment           : （留空）
+#
+# 认证优先用 NPM_TOKEN（仓库 Secret 里的 granular access token）：
+#   - 优点：首次发布也能由 CI 完成。OIDC 无法首发一个不存在的包，
+#     因为 trusted publisher 配置页挂在包自己的 Settings 下。
+#   - 缺点：token 是长期凭据，且 npm 正在收紧「bypass 2FA」的发布权限
+#     （目标时间 2027-01，见 https://gh.io/npm-gat-bypass2fa-deprecation）。
+#
+# 未配置 NPM_TOKEN 时自动回退到 OIDC 信任发布（需先在该包 Settings 配 trusted publisher）。
+# 两条路径都不需要改动工作流代码：只要 secret 存在就用 token，不存在就走 OIDC。
 
 on:
   push:
@@ -24,7 +27,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write # OIDC 换取 npm 短期凭据，必需
+  id-token: write # --provenance 签名需要 OIDC；同时供未配置 token 时回退使用
 
 concurrency:
   group: npm-publish-${{ github.ref }}
@@ -40,18 +43,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # registry-url 是 OIDC 信任发布的要求之一：npm 需要知道往哪个 registry 发起
-      # OIDC 交换。它会写一行 `_authToken=${NODE_AUTH_TOKEN}`，但发布步骤不设置
-      # NODE_AUTH_TOKEN 环境变量，该占位符解析为空 → npm 走 OIDC 路径。
-      # 关键：绝不能在任何地方设置 NODE_AUTH_TOKEN / NPM_TOKEN，否则 npm 会优先用它。
+      # registry-url 两条认证路径都需要：
+      #   - token 路径：setup-node 写入 _authToken=${NODE_AUTH_TOKEN}，发布步骤提供该变量；
+      #   - OIDC 路径：npm 需要知道往哪个 registry 发起 OIDC 交换。
+      # 注意：registry-url 本身是必需项，不要因为「怕空 token 抢先」而删掉它。
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: '22.x'
           registry-url: 'https://registry.npmjs.org'
 
-      # OIDC 信任发布要求 npm >= 11.5.1（Node 22 自带 npm 10，必须升级）
-      - name: Ensure npm supports OIDC trusted publishing
+      # OIDC 路径要求 npm >= 11.5.1（Node 22 自带 npm 10）；token 路径也建议用新版 npm
+      - name: Ensure npm is up to date
         run: |
           npm install -g npm@latest
           npm --version
@@ -77,11 +80,13 @@ jobs:
           echo "| 检查项 | 值 |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
 
-          npx_ver=$(npm --version)
-          echo "| npm 版本（需 ≥ 11.5.1） | $npx_ver |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| npm 版本 | $(npm --version) |" >> "$GITHUB_STEP_SUMMARY"
 
-          echo "| NODE_AUTH_TOKEN 是否设置 | ${NODE_AUTH_TOKEN:+SET(会覆盖OIDC，应删除)}${NODE_AUTH_TOKEN:-未设置 ✓} |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| NPM_TOKEN 是否设置 | ${NPM_TOKEN:+SET(会覆盖OIDC，应删除)}${NPM_TOKEN:-未设置 ✓} |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "| 认证路径 | **NPM_TOKEN（token，长度 ${#NODE_AUTH_TOKEN}）** |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| 认证路径 | OIDC 信任发布（未配置 NPM_TOKEN） |" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           pkg=$(node -p "require('./package.json').name")
           ver=$(node -p "require('./package.json').version")
@@ -90,21 +95,26 @@ jobs:
           repo=$(node -p "require('./package.json').repository?.url ?? 'MISSING'")
           echo "| repository.url（须与本仓库一致） | $repo |" >> "$GITHUB_STEP_SUMMARY"
 
-          # 包是否已存在于 registry —— 这是首次 OIDC 发布能否成功的硬前提
+          # 包是否已存在于 registry。token 路径不受此限制（首发也能发），OIDC 路径则必须已存在。
           if curl -sf "https://registry.npmjs.org/$pkg" > /dev/null; then
             echo "| 包在 registry 中 | 已存在 ✓ |" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "| 包在 registry 中 | **不存在 —— OIDC 无法首發，需先手动 npm publish 一次** |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| 包在 registry 中 | 不存在（token 路径可首发；OIDC 路径不可） |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           echo "| 触发事件 | ${{ github.event_name }} / ${{ github.ref }} |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --dry-run
 
       - name: Publish to npm
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        env:
+          # 有 secret 就用 token；没有则该变量为空，npm 自动回退到 OIDC
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [[ "$(node -p "require('./package.json').version")" == *-* ]]; then
             echo "预发布版本，使用 --tag next"

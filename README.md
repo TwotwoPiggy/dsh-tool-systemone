@@ -342,42 +342,81 @@ npm test
 ## 9. 发布到 npm（打 tag 自动发）
 
 `.github/workflows/publish.yml` 在推送 `v*` 或 `1.2.3` 形式的 tag 时自动执行：
-**校验 tag 与版本号一致 → `npm ci` → 冒烟测试 → `npm pack --dry-run` → `npm publish --provenance`**。
+**校验 tag 与版本号一致 → `npm ci` → 冒烟测试 → `npm pack --dry-run` → 认证自查 → `npm publish --provenance`**。
 
-认证走 **npm Trusted Publishing (OIDC)**，仓库里**不需要配置 `NPM_TOKEN`**。
+认证支持两条路径，**工作流代码不用改**，按是否配置了 secret 自动选择：
 
-### 9.1 首次发布必须先手动发一次（关键限制）
+| 路径 | 触发条件 | 能否首发新包 |
+|---|---|---|
+| **NPM_TOKEN**（granular access token） | 仓库 Secret `NPM_TOKEN` 存在 | ✅ **能** |
+| **OIDC 信任发布** | 无 `NPM_TOKEN`，且该包已配 trusted publisher | ❌ 不能，包必须已存在 |
 
-**npm 不支持为尚不存在的包预配置 Trusted Publisher。** 与 PyPI 不同，npm 没有
-「pending publisher」机制：配置入口挂在包自己的 Settings 页上，包不存在就没有那个页面，
-OIDC 发布一个全新包会直接失败。这一限制见 npm 官方 issue
-[#1926](https://github.com/npm/documentation/issues/1926)（仍为 OPEN）。
+`Diagnose auth path` 步骤会在 job summary 里写明本次实际走了哪条路径。
 
-所以 `dsh-tool-systemone` 的第一次发布必须**手动**完成：
+---
+
+## 9A. 用 NPM_TOKEN 发布（当前采用）
+
+选 token 的核心理由：**OIDC 无法首发一个不存在的包**（npm 没有 PyPI 那样的 pending
+publisher，配置页挂在包自己的 Settings 下），而 token 不受此限制，CI 能一次完成首次发布。
+
+### 9A.1 创建 token
+
+`https://www.npmjs.com/settings/twotwopiggy/tokens` → **Generate New Token → Granular Access Token**：
+
+| 选项 | 建议值 | 说明 |
+|---|---|---|
+| Token name | `dsh-tool-systemone-ci` | 便于日后识别与吊销 |
+| Expiration | 90 天或更短 | 到期需轮换 |
+| **Bypass two-factor authentication** | **勾选** | 不勾会在 CI 发布时要求 2FA，报 `EOTP` |
+| Packages and scopes | **Read and write**，仅限 `dsh-tool-systemone` | 不要给全账号写权限 |
+
+> ⚠️ **这是个会过期的方案。** npm 正在收紧「bypass 2FA」token 的发布权限，
+> 目标时间 2027-01（[官方说明](https://gh.io/npm-gat-bypass2fa-deprecation)）。
+> 届时需要迁移到 OIDC。好在两条路径可以在本工作流里并存，迁移成本只是删掉一个 secret。
+
+### 9A.2 存进仓库 Secret
 
 ```powershell
-# 1) 登录（浏览器 2FA），并确认身份
-npm login
-npm whoami                      # 必须输出 twotwopiggy
-
-# 2) 从干净的 main 检出，确认要发的内容
-git switch main
-git status --short              # 应为空
-npm pack --dry-run
-
-# 3) 手动发布 1.0.0，把包名占下来
-npm publish --access public
+# 需要 gh CLI；未安装则到 GitHub 仓库 Settings → Secrets → Actions 手动添加
+# Name 必须是 NPM_TOKEN
+gh secret set NPM_TOKEN --repo TwotwoPiggy/dsh-tool-systemone
+# 粘贴 token，回车
 ```
 
-> 不要用 `--provenance`：手动发布没有 OIDC 身份，该标志会报错。
-> 也不要把 `npm login` 产生的 token 复制到任何地方，用完即可 `npm logout`。
+确认：
 
-包存在于 registry 之后，才能真正配置 Trusted Publisher。
+```powershell
+gh secret list --repo TwotwoPiggy/dsh-tool-systemone
+```
 
-### 9.2 配置 Trusted Publisher（每仓库一次）
+### 9A.3 发布
 
-手工首發成功后，打开 `https://www.npmjs.com/package/dsh-tool-systemone/access`
-→ **Trusted Publisher → GitHub Actions**，填：
+```powershell
+npm version patch        # 或 minor / major
+git push --follow-tags
+```
+
+tag 触发工作流后即完成发布。首次发布（`v1.0.0`）同样适用，无需手动 `npm publish`。
+
+### 9A.4 token 失效的典型报错
+
+| 报错 | 原因 |
+|---|---|
+| `EOTP` / `one-time password` | token 没勾 **Bypass two-factor authentication** |
+| `E401 Unauthorized` | token 已过期、被吊销，或粘贴时带了多余空白 |
+| `E403 Forbidden` | token 的 Packages and scopes 未覆盖该包，或只给了 read |
+| `ENEEDAUTH` | Secret 名不是 `NPM_TOKEN`，或 workflow 没把它映射成 `NODE_AUTH_TOKEN` |
+
+---
+
+## 9B. 迁移到 OIDC（可选，token 过期后的归宿）
+
+包在 registry 中存在之后，才能配置 trusted publisher（[npm/documentation#1926](https://github.com/npm/documentation/issues/1926)）。
+配置好后删掉 `NPM_TOKEN` secret，工作流自动切换到 OIDC。
+
+`https://www.npmjs.com/package/dsh-tool-systemone/access`
+→ **Trusted Publisher → GitHub Actions**：
 
 | 字段 | 值 |
 |---|---|
@@ -386,18 +425,40 @@ npm publish --access public
 | Workflow filename | `publish.yml`（区分大小写，含扩展名） |
 | Environment | 留空 |
 
-也可以用 CLI（npm ≥ 11.15.0，需账号开启 2FA）：
+也可用 CLI（npm ≥ 11.15.0，账号需开启 2FA）：
 
 ```powershell
 npm trust github dsh-tool-systemone --repo TwotwoPiggy/dsh-tool-systemone --file publish.yml --allow-publish
 ```
 
-配置完成后，后续版本全部由 tag 触发、走 OIDC，不再需要任何 token。
-
 > 闲置超过两天未成功发布的 trusted-publisher 记录会过期，之后发布报 404 或 ENEEDAUTH。
 > 遇到过期的记录删掉重建即可。
 
-### 9.3 发布后续版本
+---
+
+## 9C. 通用操作
+
+### 9C.1 演练与补发
+
+`workflow_dispatch` 手动触发时默认 **`dry_run: true`**，只跑校验和打包、不真正发布；
+把 `dry_run` 取消勾选才会真发。tag 打错（比如版本号没改）时可以用它急救。
+
+### 9C.2 常见失败
+
+| 报错 | 原因 |
+|---|---|
+| `tag vX 与 package.json version Y 不一致` | 忘了改 `package.json` 版本号就打了 tag |
+| `ENEEDAUTH / need auth` | Secret 未配置或名字不对；或走 OIDC 但包还不存在、trusted publisher 未配置、工作流文件名不匹配 |
+| `404 Not Found - PUT ...` | OIDC 路径下包不存在或 trust 记录过期；token 路径下多为 scope 不足 |
+| `E422 ... repository.url` | `package.json` 的 `repository` 缺失或指向别的仓库 |
+| `EPUBLISHCONFLICT` | 该版本号已存在于 npm，只能升版本 |
+| `couldn't find remote ref <sha>`（checkout 步骤） | 本仓库是 sha256 对象格式，`actions/checkout` 必须 ≥ v6.0.3 |
+
+预发布版本（形如 `1.0.0-beta.1`）会被自动以 `--tag next` 发布，不会顶掉 `latest`。
+
+---
+
+## 9D. 发布后续版本
 
 ```powershell
 # 1) 改版本号（会自动生成一个 local 的 version commit 与 tag）
@@ -415,24 +476,8 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-### 9.4 演练与补发
-
-`workflow_dispatch` 手动触发时默认 **`dry_run: true`**，只跑校验和打包、不真正发布；
-把 `dry_run` 取消勾选才会真发。tag 打错（比如版本号没改）时可以用它急救。
-
-### 9.5 常见失败
-
-| 报错 | 原因 |
-|---|---|
-| `tag vX 与 package.json version Y 不一致` | 忘了改 `package.json` 版本号就打了 tag |
-| `ENEEDAUTH / need auth` | 包还不存在（见 9.1）、trusted publisher 未配置、工作流文件名不匹配，或 npm < 11.5.1 |
-| `404 Not Found - PUT ...` | 同上；也可能是 trusted-publisher 记录已过期 |
-| `E422 ... repository.url` | `package.json` 的 `repository` 缺失或指向别的仓库 |
-| `EPUBLISHCONFLICT` | 该版本号已存在于 npm，只能升版本 |
-| `couldn't find remote ref <sha>`（checkout 步骤） | 本仓库是 sha256 对象格式，`actions/checkout` 必须 ≥ v6.0.3 |
-| `provenance: unsupported` | `--provenance` 需要公开仓库 + OIDC；私有仓库请去掉该参数 |
-
-预发布版本（形如 `1.0.0-beta.1`）会被自动以 `--tag next` 发布，不会顶掉 `latest`。
+> 版本号必须与 tag 一致，否则 `check-version.mjs` 会在发布前失败——这是刻意的设计，
+> 防止「打了 tag 却忘了改版本」发出重复或错位的版本。
 
 ---
 
