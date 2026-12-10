@@ -353,9 +353,16 @@ npm test
 
 `Diagnose auth path` 步骤会在 job summary 里写明本次实际走了哪条路径。
 
+> **本仓库当前实际走的是 OIDC。** 仓库 Secrets 数量为 0，`NPM_TOKEN` 从未配置。
+> 证据：registry 上 `1.0.1` 的 `_npmUser.name` 是 `GitHub Actions` 且带
+> `trustedPublisher` 记录；而 `1.0.0`（首发，当时包还不存在）的发布者是 `twotwopiggy`。
+
 ---
 
-## 9A. 用 NPM_TOKEN 发布（当前采用）
+## 9A. 用 NPM_TOKEN 发布（备用路径，当前未启用）
+
+> 当前**没有配置** `NPM_TOKEN`，发布走的是 9B 的 OIDC。这一节保留为备选方案，
+> 适用于需要绕开分阶段发布审批、或在 trusted publisher 失效时应急的场景。
 
 选 token 的核心理由：**OIDC 无法首发一个不存在的包**（npm 没有 PyPI 那样的 pending
 publisher，配置页挂在包自己的 Settings 下），而 token 不受此限制，CI 能一次完成首次发布。
@@ -449,6 +456,29 @@ npm stage approve <stageId>
 | `Verify the published version actually landed` | 发出去了但卡在审核队列，**等审批** |
 | 两者都绿 | 完全发布成功 |
 
+#### 占位版 `0.0.0-stage` 只能在本地标记
+
+包首次发布后会在 `versions` 里永久留下 `0.0.0-stage`。它不影响安装
+（`latest` 指向正式版本），但列在版本页里容易让人误选。
+
+想给它打 `deprecated` 标记，**只能在本地用你的账号做**：
+
+```powershell
+npm login
+npm logout   # 若已有失效凭据，先清掉再登录
+npm login
+npm deprecate dsh-tool-systemone@0.0.0-stage "占位版本，由 npm 分阶段发布自动生成，无任何代码。请安装正式版本。"
+```
+
+**不要试图在 CI 里做。** 实测两种方式都失败：
+
+| 方式 | 报错 | 原因 |
+|---|---|---|
+| 用 `secrets.NPM_TOKEN` | `E404 not in this registry` | 该 secret 从未配置，`NODE_AUTH_TOKEN` 为空 |
+| 走 OIDC | `E404 ... you do not have permission to access it` | OIDC 身份对该版本无写权限；`0.0.0-stage` 的 `_npmUser` 是 `twotwopiggy`，不是 `GitHub Actions` |
+这也顺带说明：**trusted publisher 的授权范围只覆盖它自己发布的那些版本**，
+不能用来改动别人（哪怕是你本人）用账号发布的版本。
+
 ### 9A.5 token 失效的典型报错
 
 | 报错 | 原因 |
@@ -461,10 +491,18 @@ npm stage approve <stageId>
 
 ---
 
-## 9B. 迁移到 OIDC（可选，token 过期后的归宿）
+## 9B. OIDC 信任发布（本仓库当前采用）
 
-包在 registry 中存在之后，才能配置 trusted publisher（[npm/documentation#1926](https://github.com/npm/documentation/issues/1926)）。
-配置好后删掉 `NPM_TOKEN` secret，工作流自动切换到 OIDC。
+`1.0.1` 已由 OIDC 成功发布，说明 trusted publisher 记录已存在且工作正常。
+相比之下 OIDC 的最大限制是**不能首发一个全新的包**——包必须已在 registry 中，
+因为配置入口挂在包自己的 Settings 页（[npm/documentation#1926](https://github.com/npm/documentation/issues/1926)）。
+
+一旦包存在，OIDC 就是更优路径：无长期凭据、自动附带 provenance、不用担心 token 过期。
+若日后从 9A 的 token 方案切回来，先删掉 `NPM_TOKEN` secret，工作流自动切换，代码无需改动。
+
+### 已配置的记录
+
+若需重建（例如记录过期或换仓库），配置如下：
 
 `https://www.npmjs.com/package/dsh-tool-systemone/access`
 → **Trusted Publisher → GitHub Actions**：
@@ -484,6 +522,13 @@ npm trust github dsh-tool-systemone --repo TwotwoPiggy/dsh-tool-systemone --file
 
 > 闲置超过两天未成功发布的 trusted-publisher 记录会过期，之后发布报 404 或 ENEEDAUTH。
 > 遇到过期的记录删掉重建即可。
+
+### 验证当前发布走的是 OIDC
+
+```powershell
+# 看版本的发布者：GitHub Actions + trustedPublisher 即为 OIDC
+npm view dsh-tool-systemone@1.0.1 _npmUser
+```
 
 ---
 
