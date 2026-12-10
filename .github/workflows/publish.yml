@@ -40,15 +40,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # 故意不传 registry-url：那样 setup-node 会写一行空的
-      # _authToken=${NODE_AUTH_TOKEN}，有几率让 npm 跳过 OIDC 直接报 ENEEDAUTH。
-      # 默认 registry 就是 npmjs，无需声明。
+      # registry-url 是 OIDC 信任发布的要求之一：npm 需要知道往哪个 registry 发起
+      # OIDC 交换。它会写一行 `_authToken=${NODE_AUTH_TOKEN}`，但发布步骤不设置
+      # NODE_AUTH_TOKEN 环境变量，该占位符解析为空 → npm 走 OIDC 路径。
+      # 关键：绝不能在任何地方设置 NODE_AUTH_TOKEN / NPM_TOKEN，否则 npm 会优先用它。
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: '22.x'
+          registry-url: 'https://registry.npmjs.org'
 
-      # Trusted Publishing 要求 npm >= 11.5.1
+      # OIDC 信任发布要求 npm >= 11.5.1（Node 22 自带 npm 10，必须升级）
       - name: Ensure npm supports OIDC trusted publishing
         run: |
           npm install -g npm@latest
@@ -66,6 +68,36 @@ jobs:
 
       - name: Show what will be published
         run: npm pack --dry-run
+
+      # 发布失败时最常见的两种报错是 ENEEDAUTH 和 404，二者都可能由多个原因引起。
+      # 这一步把「npm 到底会走哪条认证路径」摊开，避免下次还要靠猜。
+      - name: Diagnose auth path
+        run: |
+          echo "### 发布前置条件自查" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 检查项 | 值 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          npx_ver=$(npm --version)
+          echo "| npm 版本（需 ≥ 11.5.1） | $npx_ver |" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "| NODE_AUTH_TOKEN 是否设置 | ${NODE_AUTH_TOKEN:+SET(会覆盖OIDC，应删除)}${NODE_AUTH_TOKEN:-未设置 ✓} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| NPM_TOKEN 是否设置 | ${NPM_TOKEN:+SET(会覆盖OIDC，应删除)}${NPM_TOKEN:-未设置 ✓} |" >> "$GITHUB_STEP_SUMMARY"
+
+          pkg=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          echo "| 包名@版本 | $pkg@$ver |" >> "$GITHUB_STEP_SUMMARY"
+
+          repo=$(node -p "require('./package.json').repository?.url ?? 'MISSING'")
+          echo "| repository.url（须与本仓库一致） | $repo |" >> "$GITHUB_STEP_SUMMARY"
+
+          # 包是否已存在于 registry —— 这是首次 OIDC 发布能否成功的硬前提
+          if curl -sf "https://registry.npmjs.org/$pkg" > /dev/null; then
+            echo "| 包在 registry 中 | 已存在 ✓ |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| 包在 registry 中 | **不存在 —— OIDC 无法首發，需先手动 npm publish 一次** |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "| 触发事件 | ${{ github.event_name }} / ${{ github.ref }} |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run

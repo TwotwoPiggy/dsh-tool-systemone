@@ -346,26 +346,61 @@ npm test
 
 认证走 **npm Trusted Publishing (OIDC)**，仓库里**不需要配置 `NPM_TOKEN`**。
 
-### 9.1 首次配置（每仓库一次）
+### 9.1 首次发布必须先手动发一次（关键限制）
 
-1. 在 npmjs.com 打开 `dsh-tool-systemone` 的 **Settings → Trusted Publisher → GitHub Actions**，
-   填：
+**npm 不支持为尚不存在的包预配置 Trusted Publisher。** 与 PyPI 不同，npm 没有
+「pending publisher」机制：配置入口挂在包自己的 Settings 页上，包不存在就没有那个页面，
+OIDC 发布一个全新包会直接失败。这一限制见 npm 官方 issue
+[#1926](https://github.com/npm/documentation/issues/1926)（仍为 OPEN）。
 
-   | 字段 | 值 |
-   |---|---|
-   | Organization or user | `TwotwoPiggy` |
-   | Repository | `dsh-tool-systemone` |
-   | Workflow filename | `publish.yml` |
-   | Environment | 留空 |
-
-   > 包还没发布时，这个表单叫 **Pending trusted publisher**，可以提前填，同样有效。
-2. 确认工作流里有 `permissions: id-token: write`（本仓库已写好）。缺这一行会在发布时报
-   `OIDC token request failed`。
-
-### 9.2 发布一个版本
+所以 `dsh-tool-systemone` 的第一次发布必须**手动**完成：
 
 ```powershell
-# 1) 改版本号（会自动生成一个 local 的 version commit 与 tag，见下）
+# 1) 登录（浏览器 2FA），并确认身份
+npm login
+npm whoami                      # 必须输出 twotwopiggy
+
+# 2) 从干净的 main 检出，确认要发的内容
+git switch main
+git status --short              # 应为空
+npm pack --dry-run
+
+# 3) 手动发布 1.0.0，把包名占下来
+npm publish --access public
+```
+
+> 不要用 `--provenance`：手动发布没有 OIDC 身份，该标志会报错。
+> 也不要把 `npm login` 产生的 token 复制到任何地方，用完即可 `npm logout`。
+
+包存在于 registry 之后，才能真正配置 Trusted Publisher。
+
+### 9.2 配置 Trusted Publisher（每仓库一次）
+
+手工首發成功后，打开 `https://www.npmjs.com/package/dsh-tool-systemone/access`
+→ **Trusted Publisher → GitHub Actions**，填：
+
+| 字段 | 值 |
+|---|---|
+| Organization or user | `TwotwoPiggy` |
+| Repository | `dsh-tool-systemone` |
+| Workflow filename | `publish.yml`（区分大小写，含扩展名） |
+| Environment | 留空 |
+
+也可以用 CLI（npm ≥ 11.15.0，需账号开启 2FA）：
+
+```powershell
+npm trust github dsh-tool-systemone --repo TwotwoPiggy/dsh-tool-systemone --file publish.yml --allow-publish
+```
+
+配置完成后，后续版本全部由 tag 触发、走 OIDC，不再需要任何 token。
+
+> 闲置超过两天未成功发布的 trusted-publisher 记录会过期，之后发布报 404 或 ENEEDAUTH。
+> 遇到过期的记录删掉重建即可。
+
+### 9.3 发布后续版本
+
+```powershell
+# 1) 改版本号（会自动生成一个 local 的 version commit 与 tag）
 npm version patch        # 或 minor / major
 # 2) 推送提交和 tag
 git push --follow-tags
@@ -380,19 +415,21 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-### 9.3 演练与补发
+### 9.4 演练与补发
 
 `workflow_dispatch` 手动触发时默认 **`dry_run: true`**，只跑校验和打包、不真正发布；
 把 `dry_run` 取消勾选才会真发。tag 打错（比如版本号没改）时可以用它急救。
 
-### 9.4 常见失败
+### 9.5 常见失败
 
 | 报错 | 原因 |
 |---|---|
 | `tag vX 与 package.json version Y 不一致` | 忘了改 `package.json` 版本号就打了 tag |
-| `403 ... you do not have permission` | Trusted Publisher 的仓库名/工作流文件名写错 |
-| `OIDC token request failed` | 缺 `id-token: write` 权限，或 npm < 11.5.1 |
+| `ENEEDAUTH / need auth` | 包还不存在（见 9.1）、trusted publisher 未配置、工作流文件名不匹配，或 npm < 11.5.1 |
+| `404 Not Found - PUT ...` | 同上；也可能是 trusted-publisher 记录已过期 |
+| `E422 ... repository.url` | `package.json` 的 `repository` 缺失或指向别的仓库 |
 | `EPUBLISHCONFLICT` | 该版本号已存在于 npm，只能升版本 |
+| `couldn't find remote ref <sha>`（checkout 步骤） | 本仓库是 sha256 对象格式，`actions/checkout` 必须 ≥ v6.0.3 |
 | `provenance: unsupported` | `--provenance` 需要公开仓库 + OIDC；私有仓库请去掉该参数 |
 
 预发布版本（形如 `1.0.0-beta.1`）会被自动以 `--tag next` 发布，不会顶掉 `latest`。
