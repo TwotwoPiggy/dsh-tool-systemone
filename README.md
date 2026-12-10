@@ -403,16 +403,20 @@ tag 触发工作流后即完成发布。首次发布（`v1.0.0`）同样适用�
 
 **这是最容易踩的坑：`npm publish` 在 CI 里返回成功，包却没过审、没生效。**
 
-npm 的[分阶段发布](https://docs.npmjs.com/staged-publishing)（staged publishing）会把
-自动化流程提交的版本放进审核队列。若此时包**尚不存在**，registry 上会先出现一个占位版本：
+npm 的[分阶段发布](https://docs.npmjs.org/staged-publishing)（staged publishing）会把
+自动化流程提交的版本放进审核队列。表现分两种情况：
+
+**情况 1：包首次创建** —— registry 上会出现一个占位版本：
 
 ```
 0.0.0-stage   ← description: "Temporary package placeholder for staged publishing"
                 stub: true, 只有 2 个文件、300 多字节
 ```
 
-也就是说 `dist-tags.latest` 会停在 `0.0.0-stage`，而真正的 `1.0.0` 还躺在队列里。
-**`npm publish` 的退出码是 0**，单看日志会以为发布成功。
+**情况 2：已有包发新版** —— **不产生占位版**，`dist-tags.latest` 就停在**旧版本**上，
+新版本在 `versions` 里根本不存在。这种情况更隐蔽，容易误以为版本号写错了。
+
+两种情况下 **`npm publish` 的退出码都是 0**，单看日志会以为发布成功。
 
 > token 的 **Bypass 2FA 不适用于审批环节**。审批必须由维护者本人带 2FA 完成，
 > 这是该机制的立意所在（proof-of-presence）。
@@ -427,12 +431,23 @@ npm stage approve <stageId>
 
 或网页：`https://www.npmjs.com/package/dsh-tool-systemone` → **Staged publishes** → Approve。
 
-批准后 `latest` 才会变成 `1.0.0`，此时才算真正可安装。
+批准后 `latest` 才会变成新版本，此时才算真正可安装。
 
-工作流里的 `Verify the published version actually landed` 步骤专门抓这种假成功：
-它比对 `dist-tags.latest` 与 `package.json` 的版本，发现是 `0.0.0-stage` 就**报错并退出 1**，
-同时在 job summary 里给出审批命令。所以**工作流变红不一定是发布失败**，
-要看它是哪一步红的。
+> **批准后不要重跑工作流。** 版本已在 registry 中，重跑只会得到 `EPUBLISHCONFLICT`。
+> 工作流的 `Publish to npm` 步骤已加了「版本已存在则跳过」的判断来避免这种假红。
+
+工作流的 `Verify the published version actually landed` 步骤专门抓这种假成功：
+它查新版本**是否出现在 registry 的 `versions` 列表里**（而不是只比对 `latest`，
+因为情况 2 下 `latest` 只是停在旧版本上），并重试约 60 秒容忍传播延迟。
+判定为未生效时**报错退出 1**，同时在 job summary 里给出审批命令。
+
+所以**工作流变红不一定是发布失败**，要看它是哪一步红的：
+
+| 红的步骤 | 含义 |
+|---|---|
+| `Publish to npm` | 真的没发出去：认证、权限或冲突 |
+| `Verify the published version actually landed` | 发出去了但卡在审核队列，**等审批** |
+| 两者都绿 | 完全发布成功 |
 
 ### 9A.5 token 失效的典型报错
 

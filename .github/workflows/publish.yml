@@ -111,61 +111,93 @@ jobs:
         run: npm publish --dry-run
 
       - name: Publish to npm
+        id: publish
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
         env:
           # 有 secret 就用 token；没有则该变量为空，npm 自动回退到 OIDC
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [[ "$(node -p "require('./package.json').version")" == *-* ]]; then
+          pkg=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+
+          # 版本已存在时直接跳过。重跑工作流（比如审批后想确认）会走到这里，
+          # 否则必然 EPUBLISHCONFLICT 报红，容易被误读成发布失败。
+          if curl -sf "https://registry.npmjs.org/$pkg/$ver" > /dev/null; then
+            echo "$pkg@$ver 已存在于 registry，跳过发布。"
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "already_published=false" >> "$GITHUB_OUTPUT"
+          if [[ "$ver" == *-* ]]; then
             echo "预发布版本，使用 --tag next"
             npm publish --access public --provenance --tag next
           else
             npm publish --access public --provenance
           fi
 
-      # npm 的「分阶段发布」会把 CI 提交的版本放进审核队列，registry 上只出现一个
-      # 0.0.0-stage 占位版本，此时 npm publish 仍然返回 0 —— 看起来发布成功，实际没有。
-      # 这一步专门把这种假成功抓出来，并明确告诉维护者要去哪里审批。
+      # npm 的「分阶段发布」会把 CI 提交的版本放进审核队列，此时 npm publish 仍返回 0，
+      # 看起来发布成功、实际没生效。必须靠回查 registry 才能发现。
+      #
+      # 两种情况都要识别：
+      #   1) 包首次创建 → registry 出现 0.0.0-stage 占位版
+      #   2) 已有包发新版 → 不产生占位版，latest 停在旧版本
+      # 情况 2 曾被我误判成「版本号写错」，所以这里统一按「版本是否出现在 versions 里」判断。
       - name: Verify the published version actually landed
         run: |
           pkg=$(node -p "require('./package.json').name")
           ver=$(node -p "require('./package.json').version")
-          sleep 5   # registry 一致性有短暂延迟
 
-          latest=$(curl -s "https://registry.npmjs.org/$pkg" \
-            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
-                try { const p=JSON.parse(s); console.log(p["dist-tags"]?.latest ?? "MISSING") }
-                catch { console.log("MISSING") }
-              })')
+          # registry 有传播延迟，重试几次；最多等约 60 秒
+          for i in $(seq 1 12); do
+            info=$(curl -s "https://registry.npmjs.org/$pkg" | node -e '
+              let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+                try {
+                  const p=JSON.parse(s)
+                  console.log(JSON.stringify({
+                    latest: p["dist-tags"]?.latest ?? "MISSING",
+                    hasVer: Object.prototype.hasOwnProperty.call(p.versions ?? {}, process.argv[1]),
+                  }))
+                } catch { console.log(JSON.stringify({latest:"MISSING",hasVer:false})) }
+              })' "$ver")
 
-          echo "期望版本: $ver / registry latest: $latest"
+            latest=$(echo "$info"  | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).latest')
+            hasver=$(echo "$info"  | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).hasVer')
 
-          if [ "$latest" = "$ver" ]; then
-            echo "✓ $pkg@$ver 已真正发布到 registry"
-            exit 0
-          fi
+            echo "尝试 $i: 期望 $ver / latest=$latest / versions 含此版本=$hasver"
+            if [ "$hasver" = "true" ] && [ "$latest" = "$ver" ]; then
+              echo "✓ $pkg@$ver 已真正发布到 registry，且为 latest"
+              exit 0
+            fi
+            [ "$i" -lt 12 ] && sleep 5
+          done
 
-          if [ "$latest" = "0.0.0-stage" ]; then
+          # 到此说明版本没有生效。区分「在队列里等审批」和真正的错误。
+          if [ "$hasver" = "false" ]; then
             {
               echo "### ⚠️ 发布进入了审核队列，尚未生效"
               echo ""
-              echo "npm 的分阶段发布（staged publishing）把 \`$pkg@$ver\` 放进了审核队列，"
-              echo "registry 上目前只有占位版本 \`0.0.0-stage\`。"
+              echo "npm 的分阶段发布（staged publishing）把 \`$pkg@$ver\` 收进了审核队列，"
+              echo "registry 上目前看不到这个版本（latest 仍是 \`$latest\`）。"
               echo ""
-              echo "**需要维护者用 2FA 手动批准**（token 的 bypass 2FA 不适用于审批环节）："
+              echo "**这不是版本号错误，需要你用 2FA 手动批准**"
+              echo "（token 的 bypass 2FA 不适用于审批环节）："
               echo ""
               echo '```'
+              echo "npm login"
               echo "npm stage list $pkg"
               echo "npm stage approve <stageId>"
               echo '```'
               echo ""
-              echo "或在网页操作：https://www.npmjs.com/package/$pkg → Staged publishes → Approve"
+              echo "或网页：https://www.npmjs.com/package/$pkg → Staged publishes → Approve"
+              echo ""
+              echo "> 批准后不要再重跑本工作流：版本已存在，重跑只会得到 EPUBLISHCONFLICT。"
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::发布进入审核队列，需手动 2FA 审批。详见 job summary。"
+            echo "::error::发布进入审核队列，需 2FA 审批。详见 job summary。"
             exit 1
           fi
 
-          echo "::error::registry latest 是 $latest，与期望的 $ver 不符。"
+          echo "::error::$ver 已存在于 registry，但 latest 是 $latest —— 可能只是 dist-tag 未更新。"
           exit 1
 
       - name: Summary
