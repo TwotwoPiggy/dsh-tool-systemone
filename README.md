@@ -1,5 +1,7 @@
 # System One 决策工具（DSH 插件）
 
+> 仓库：https://github.com/TwotwoPiggy/dsh-tool-systemone
+
 给 DeepSeek Harness（DSH）加一个 `systemone_judge` 工具：把一段证据和若干**带类型的判断问题**
 发给 TypeSafe System One 协议的决策模型，拿回**每题一个概率**，而不是一段生成的文本。
 
@@ -66,7 +68,13 @@ New-Item -ItemType SymbolicLink -Path $link -Target '<本仓库绝对路径>'
 
 ### 方式 B：通过插件管理器安装
 
-在 DSH Web 界面的「设置 → 插件」里添加本地路径或 `github:` 源，由插件管理器写入 profile。
+在 DSH Web 界面的「设置 → 插件」里添加 `github:` 源或本地路径，由插件管理器写入 profile：
+
+```
+github:TwotwoPiggy/dsh-tool-systemone
+```
+
+注意：`github:` 源同样不包含 `node_modules/`，装完仍需在安装目录跑一次 `npm install`。
 
 ### 安装后验证
 
