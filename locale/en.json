@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "System One decisions",
+    "description": "Adds a systemone_judge tool that asks Intern's intern-decision-4b model for calibrated probabilities instead of generated text.",
+    "detail": "docs/DETAIL.md"
+  }
+}

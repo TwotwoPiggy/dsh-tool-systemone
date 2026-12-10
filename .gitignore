@@ -1,0 +1,7 @@
+# 依赖走标准安装，不纳入版本管理。
+node_modules/
+
+*.log
+scratch/
+.DS_Store
+Thumbs.db

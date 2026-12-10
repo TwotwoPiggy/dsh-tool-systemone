@@ -1,0 +1,9 @@
+- insert:
+    - id: tool-systemone
+      name: '@local/dsh-tool-systemone'
+      config:
+        # Switch gateway by preset; set any field below to override it.
+        #   intern-tokenplan : https://discovery-api.intern-ai.org.cn/v1 (intern-decision-4b)
+        #   system-one-dev   : https://system-one.dev/v1 (jev)
+        #   local-lmdeploy   : http://127.0.0.1:23333/v1 (self-hosted Intern-Decision)
+        preset: intern-tokenplan

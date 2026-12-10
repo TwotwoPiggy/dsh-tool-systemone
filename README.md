@@ -1,0 +1,263 @@
+# System One 决策工具（DSH 插件）
+
+给 DeepSeek Harness（DSH）加一个 `systemone_judge` 工具：把一段证据和若干**带类型的判断问题**
+发给 TypeSafe System One 协议的决策模型，拿回**每题一个概率**，而不是一段生成的文本。
+
+```
+systemone_judge(state="客户说被重复扣款两次，要求退回多扣的钱。", questions={...})
+  → is_urgent         : P(yes) = 0.91
+  → category          : "billing"（confidence 0.84）
+  → severity          : 2.4 / 4（level 概率分布）
+```
+
+它解决的是「生成模型不适合当裁判」的问题：分类、路由、放行门禁、质量打标，需要的是一个
+**可解释的标量**，而不是另一段可以被说服的文字。
+
+---
+
+## 1. 为什么是工具，而不是一个模型提供商
+
+DSH 的 LLM 接缝只暴露生成类协议（`openai-completions`、`openai-responses`、
+`anthropic-messages`、`google-generative-ai`），System One 不在其中：
+
+- 请求体没有 `stream` 字段，没有最大输出长度的概念；
+- 返回的是每题的答案分布，不是 message；
+- 因此它**无法被选为一个聊天模型**。
+
+所以本插件走的是工具注册表（`ctx.tools.register()`），每次判定是一次工具调用。这样不需要
+改 DSH 的已安装源码，升级也不会被覆盖。
+
+| | pi-ai 的 LLM provider 路由 | 本工具插件 |
+|---|---|---|
+| 扩展点 | `ctx.llm.stream()` | `ctx.tools.register()` |
+| 谁发请求 | pi-ai SDK | 插件自己的 `fetch` |
+| 依赖 pi-ai | 是 | **否** |
+| 可被选为聊天模型 | 是 | 否 |
+| 能在 DSH 里用 | 否（该协议未接线到接缝） | 是 |
+
+> 插件只有两个运行时导入：Node 内置的 `node:fs`、`node:path`，以及用于配置声明的
+> `@deepseek-ai/schemastery`。请求、`bool → noul` 的翻译、答案归一化全部在本仓库实现，
+> **不依赖 pi-ai 或任何第三方 SDK**。
+
+---
+
+## 2. 安装
+
+插件以 DSH 的 profile 依赖形式安装。任选一种：
+
+### 方式 A：本地路径 link（开发调试推荐）
+
+```powershell
+# 1) 在 profile 的 package.json 里加一条 link 依赖
+#    "@local/dsh-tool-systemone": "link:<本仓库绝对路径>"
+# 2) 并在 dsh.profile.bundles 里追加 "@local/dsh-tool-systemone"
+# 3) 让 pnpm 建立链接
+pnpm install
+```
+
+如果 profile 目录里 `pnpm install` 因为没有 TTY 而中止（`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`），
+可以直接补一个符号链接，效果等价：
+
+```powershell
+$link = "$env:USERPROFILE\.dsh\profiles\<profile>\node_modules\@local\dsh-tool-systemone"
+Remove-Item $link -Force -ErrorAction SilentlyContinue
+New-Item -ItemType SymbolicLink -Path $link -Target '<本仓库绝对路径>'
+```
+
+### 方式 B：通过插件管理器安装
+
+在 DSH Web 界面的「设置 → 插件」里添加本地路径或 `github:` 源，由插件管理器写入 profile。
+
+### 安装后验证
+
+```powershell
+cd "$env:USERPROFILE\.dsh\profiles\<profile>"
+node --input-type=module -e "const p = await import('@local/dsh-tool-systemone'); console.log(p.name, Object.keys(p.PRESETS))"
+```
+
+应输出 `tool-systemone [ 'intern-tokenplan', 'system-one-dev', 'local-lmdeploy' ]`。
+之后重启 DSH，工具列表里会出现 `systemone_judge`。
+
+### 依赖安装
+
+本仓库不提交 `node_modules/`。`@deepseek-ai/schemastery` 是标准 npm 依赖，装在插件目录里即可：
+
+```powershell
+cd <本仓库绝对路径>
+npm install          # 或 pnpm install，会生成并遵守 lockfile
+```
+
+这会生成 `package-lock.json`（**纳入版本管理**）和本地 `node_modules/`（**不纳入**）。
+
+> 为什么必须在插件目录装而不是只靠 profile：`plugin_manager` 对本地路径是**链接**而非安装，
+> 链接的包不会自动装它自己的依赖。npm 的 `node_modules` 解析会向上查找，插件目录里的
+> `node_modules/` 正好满足这一点，所以装一次就够，profile 那边无需关心。
+> 若漏装，激活时会报 `ERR_MODULE_NOT_FOUND`。
+
+---
+
+## 3. 配置
+
+配置在 profile 的 `cordis.patch.yml` 里，通过导出的 `Config` schema 校验，字段名写错会在激活
+阶段直接报错而不是被静默忽略。所有字段都是可选的，空配置就是一条可用的 Intern TokenPlan 路由。
+
+| 字段 | 默认值 | 含义 |
+|---|---|---|
+| `preset` | `intern-tokenplan` | 具名网关，用来补齐未显式设置的字段 |
+| `baseURL` | 取自 preset | 端点基址，插件自动追加 `/systemone` |
+| `model` | 取自 preset | 决策模型 id，必须在该网关上支持 System One |
+| `apiKeyEnv` | 取自 preset | 凭据名：先查环境变量，再查 DSH 凭据库 |
+| `timeoutMs` | `60000` | 单次请求超时（毫秒） |
+
+显式设置的字段永远覆盖 preset，所以可以拿 preset 当基线、只改其中一项。
+
+内置预设：
+
+| Preset | 端点 | 模型 |
+|---|---|---|
+| `intern-tokenplan` | `https://discovery-api.intern-ai.org.cn/v1` | `intern-decision-4b` |
+| `system-one-dev` | `https://system-one.dev/v1` | `jev` |
+| `local-lmdeploy` | `http://127.0.0.1:23333/v1` | `intern-decision-4b` |
+
+切换网关只需改 `preset`：
+
+```yaml
+- id: tool-systemone
+  name: '@local/dsh-tool-systemone'
+  config:
+    preset: system-one-dev
+    apiKeyEnv: SYSTEMONE_API_KEY
+```
+
+---
+
+## 4. 凭据
+
+插件**从不写入、复制或缓存密钥**，每次调用现取：
+
+1. 环境变量 `apiKeyEnv` 指定的名字；
+2. 若没有，再读 `~/.dsh/.credentials.yaml` 的 `refs:` 段。
+
+因为密钥是运行时解析的，key 轮换后只需在 DSH 设置里更新对应凭证，插件自动跟随。
+
+```powershell
+$env:DISCOVERY_API_KEY = 'sk-...'   # 仅示例，不要把真实值写进仓库
+```
+
+---
+
+## 5. 怎么提问
+
+`state` 是全部问题共用的证据；`questions` 以 id 为键，每题必须声明 `type` 和 `instructions`。
+`criteria` 对三种题型**都是必填**，形状不符会被端点拒绝，不会被自动纠正：
+
+| 题型 | `criteria` 形状 | 返回值 |
+|---|---|---|
+| `bool` | 恰好含 `true` / `false` 两个键的对象 | `probability` + `decision`（阈值为 0.5） |
+| `choice` | 有序对象：选项名 → 描述 | `choice` + 全部选项概率 + `confidence` |
+| `score` | 有序数组：各等级描述（取值 0,1,2…） | `score`（概率加权）+ 各级概率 + `confidence` + `legend` |
+
+线上协议里 `bool` 写作 `noul`，插件负责双向翻译，调用侧只用 `bool`。
+
+示例：
+
+```json
+{
+  "state": "客户说被重复扣款两次，要求退回多扣的钱，附了两张账单截图。",
+  "questions": {
+    "is_urgent": {
+      "type": "bool",
+      "instructions": "这条工单是否需要在 4 小时内响应？",
+      "criteria": { "true": "涉及资金且客户已明确要求退款", "false": "可排入常规队列" }
+    },
+    "category": {
+      "type": "choice",
+      "instructions": "这张工单属于哪个团队？",
+      "criteria": {
+        "billing": "账单、扣款、退款相关",
+        "technical": "产品功能异常",
+        "other": "无法判断，转人工分诊"
+      }
+    }
+  }
+}
+```
+
+一次请求可带 1–16 个问题。对同一段 `state` 一次问多题比反复调用更省，因为计费只统计输入 token。
+
+---
+
+## 6. 已知限制
+
+- **答案是概率，不是结论。** 判断贴近 0.5 时要先看 `confidence` 再决定是否采纳。
+- `bool` 的答案**不返回 `confidence`**，端点只给概率，阈值需要调用方自己定。
+- 端点拒绝 `stream`；计费只算输入 token，输出不计。
+- 模型 id 写错时，插件会去查该网关的 `/v1/models` 并把实际可用的决策模型列出来；
+  这一步是尽力而为，列表读不到就原样抛出原错误。
+- 「能聊天」不等于「能决策」。在 Intern TokenPlan 上要 `jev`、`clef-flash`、`decider` 等名字会失败；
+  要 `Sage-S2.1-Flash` 这类聊天模型会报 `does not support systemone protocol`。
+  `intern-decision-4b` 的定位是 **Jev/TypeSafe 兼容**——它遵循同一套协议，但不是那个商用模型本体。
+
+---
+
+## 7. 脱敏说明
+
+本仓库可公开分享，已做如下处理：
+
+| 项目 | 处理方式 |
+|---|---|
+| API Key / Bearer Token | 仓库内**不存在任何真实密钥**；示例一律用 `sk-...`、`YOUR_API_KEY` 占位 |
+| 账号 / 组织 / 租户标识 | 无 |
+| 本机绝对路径 | 一律改为 `<本仓库绝对路径>`、`$env:USERPROFILE\.dsh\profiles\<profile>` 等占位符 |
+| 会话 id / 跟踪 id | 无 |
+| 内网地址 / 私有域名 | 无（`127.0.0.1:23333` 只是 LMDeploy 的默认本地端口） |
+| 凭证库内容 | 只说明「从这个文件读取」，不包含任何条目值 |
+
+`index.js` 内的 `DEFAULT_BASE_URL` 与 preset 中的端点均为**公开文档地址**，可保留。
+若你的部署使用私有网关，请改 `config.baseURL`，不要改代码里的常量。
+
+新增配置或示例时请遵守同一规则：**只写占位符，不写真实凭据**。
+
+---
+
+## 8. 目录结构
+
+| 路径 | 说明 |
+|---|---|
+| `index.js` | 插件实现：工具注册、问题校验与翻译、请求、答案归一化、凭据解析 |
+| `package.json` | 包元数据；`dsh.bundle.patch` 指向 patch 文件，`files` 决定发布内容 |
+| `cordis.patch.yml` | bundle 默认 patch：插入 `tool-systemone` 行并给出 preset |
+| `docs/DETAIL.md` | 设计取舍与协议细节（英文），插件详情页直接引用 |
+| `locale/zh.json`、`locale/en.json` | 插件列表里的标题与描述 |
+| `icon.svg` | 插件图标 |
+| `scripts/smoke.mjs` | 冒烟测试：加载插件、检查工具定义与配置 schema，不需要联网 |
+| `package-lock.json` | 依赖锁文件，纳入版本管理 |
+| `node_modules/` | 本地安装产物，**不纳入版本管理**，由 `npm install` 重建 |
+
+冒烟测试：
+
+```powershell
+npm run smoke
+# 或 node scripts/smoke.mjs
+# registered tool: systemone_judge
+# params required: [ 'state', 'questions' ]
+# presets: [ 'intern-tokenplan', 'system-one-dev', 'local-lmdeploy' ]
+# config schema keys: [ 'preset', 'apiKeyEnv', 'baseURL', 'model', 'timeoutMs' ]
+```
+
+---
+
+## 9. 验证状况
+
+- 依赖经 `npm install` 正规安装（`@deepseek-ai/schemastery@3.18.1` + `cosmokit` + `@standard-schema/spec`）；
+- 模块加载与 `Config` / `PRESETS` 导出已在目标 DSH profile 内验证通过；
+- 工具链路曾在 Intern TokenPlan 网关做过真实调用（`/v1/models` 探测 + `/v1/systemone` 判定），
+  返回了逐题概率与 `confidence`；
+- 该网关之外的两个 preset（`system-one-dev`、`local-lmdeploy`）**未做联网验证**，
+  它们只是协议兼容的等价路由，需要各自的 key / 本地服务。
+
+---
+
+## 10. 许可
+
+随宿主项目。若无另行说明，按 MIT 处理。

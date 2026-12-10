@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "System One 决策",
+    "description": "新增 systemone_judge 工具，用 intern-decision-4b 决策模型返回概率化判断，而不是生成文本。",
+    "detail": "docs/DETAIL.md"
+  }
+}
