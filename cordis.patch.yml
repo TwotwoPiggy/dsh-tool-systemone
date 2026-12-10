@@ -1,6 +1,6 @@
 - insert:
     - id: tool-systemone
-      name: '@local/dsh-tool-systemone'
+      name: dsh-tool-systemone
       config:
         # Switch gateway by preset; set any field below to override it.
         #   intern-tokenplan : https://discovery-api.intern-ai.org.cn/v1 (intern-decision-4b)

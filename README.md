@@ -47,12 +47,27 @@ DSH 的 LLM 接缝只暴露生成类协议（`openai-completions`、`openai-resp
 
 插件以 DSH 的 profile 依赖形式安装。任选一种：
 
-### 方式 A：本地路径 link（开发调试推荐）
+### 方式 A：从 npm 安装（推荐）
+
+```powershell
+dsh plugin --profile web add dsh-tool-systemone
+```
+
+升级：
+
+```powershell
+dsh plugin --profile web remove dsh-tool-systemone
+dsh plugin --profile web add dsh-tool-systemone@latest
+```
+
+装完重启 `dsh web` 生效。
+
+### 方式 B：本地路径 link（开发调试推荐）
 
 ```powershell
 # 1) 在 profile 的 package.json 里加一条 link 依赖
-#    "@local/dsh-tool-systemone": "link:<本仓库绝对路径>"
-# 2) 并在 dsh.profile.bundles 里追加 "@local/dsh-tool-systemone"
+#    "dsh-tool-systemone": "link:<本仓库绝对路径>"
+# 2) 并在 dsh.profile.bundles 里追加 "dsh-tool-systemone"
 # 3) 让 pnpm 建立链接
 pnpm install
 ```
@@ -61,12 +76,12 @@ pnpm install
 可以直接补一个符号链接，效果等价：
 
 ```powershell
-$link = "$env:USERPROFILE\.dsh\profiles\<profile>\node_modules\@local\dsh-tool-systemone"
+$link = "$env:USERPROFILE\.dsh\profiles\<profile>\node_modules\dsh-tool-systemone"
 Remove-Item $link -Force -ErrorAction SilentlyContinue
 New-Item -ItemType SymbolicLink -Path $link -Target '<本仓库绝对路径>'
 ```
 
-### 方式 B：通过插件管理器安装
+### 方式 C：通过插件管理器安装
 
 在 DSH Web 界面的「设置 → 插件」里添加 `github:` 源或本地路径，由插件管理器写入 profile：
 
@@ -80,7 +95,7 @@ github:TwotwoPiggy/dsh-tool-systemone
 
 ```powershell
 cd "$env:USERPROFILE\.dsh\profiles\<profile>"
-node --input-type=module -e "const p = await import('@local/dsh-tool-systemone'); console.log(p.name, Object.keys(p.PRESETS))"
+node --input-type=module -e "const p = await import('dsh-tool-systemone'); console.log(p.name, Object.keys(p.PRESETS))"
 ```
 
 应输出 `tool-systemone [ 'intern-tokenplan', 'system-one-dev', 'local-lmdeploy' ]`。
@@ -88,7 +103,8 @@ node --input-type=module -e "const p = await import('@local/dsh-tool-systemone')
 
 ### 依赖安装
 
-本仓库不提交 `node_modules/`。`@deepseek-ai/schemastery` 是标准 npm 依赖，装在插件目录里即可：
+从 npm 安装（方式 A）时依赖由包管理器自动装好，**无需**手动 `npm install`。
+只有本地 link（方式 B）和 `github:` 源（方式 C）才需要，因为二者都不提交也不带 `node_modules/`：
 
 ```powershell
 cd <本仓库绝对路径>
@@ -131,7 +147,7 @@ npm install          # 或 pnpm install，会生成并遵守 lockfile
 
 ```yaml
 - id: tool-systemone
-  name: '@local/dsh-tool-systemone'
+  name: 'dsh-tool-systemone'
   config:
     preset: system-one-dev
     apiKeyEnv: SYSTEMONE_API_KEY
@@ -141,15 +157,81 @@ npm install          # 或 pnpm install，会生成并遵守 lockfile
 
 ## 4. 凭据
 
-插件**从不写入、复制或缓存密钥**，每次调用现取：
+插件**从不写入、复制或缓存密钥**，每次工具调用都重新解析。取值链只有两级
+（`index.js` 的 `resolveApiKey()`）：
 
-1. 环境变量 `apiKeyEnv` 指定的名字；
-2. 若没有，再读 `~/.dsh/.credentials.yaml` 的 `refs:` 段。
+```
+① 环境变量 process.env[apiKeyEnv]          ← 优先
+② ~/.dsh/.credentials.yaml 的 refs: 段     ← 回退
+③ 都没有 → 调用时抛错，不会静默降级
+```
 
-因为密钥是运行时解析的，key 轮换后只需在 DSH 设置里更新对应凭证，插件自动跟随。
+`apiKeyEnv` 缺省时取 preset 的默认值：
+
+| preset | 默认 `apiKeyEnv` |
+|---|---|
+| `intern-tokenplan` | `DISCOVERY_API_KEY` |
+| `system-one-dev` | `SYSTEMONE_API_KEY` |
+| `local-lmdeploy` | `LOCAL_DECISION_API_KEY` |
+
+### `refs:` 与 `records:` 的区别（重要）
+
+凭据库是 DSH 自己的文件，但插件**只读顶层 `refs:` 块**：
+
+```yaml
+version: 1
+refs:                       # ← 插件只认这里，逐行的 KEY: value
+  DEEPSEEK_API_KEY: sk-...
+  DISCOVERY_API_KEY: sk-...
+records:                    # ← 加密记录，插件完全不读
+  - kind: ...
+    payload:
+      secret: ...
+```
+
+`records:` 里那些 `kind` / `payload` / `secret` / `id` / `token` 条目是 DSH 的加密存储，
+`readCredentialStore()` 明确跳过。**如果某个 key 只存在于 `records:` 里，插件会认为「没有 key」并
+报 `no API key found`** —— 这时必须往 `refs:` 里补一条同名引用。
+
+解析是逐行正则而非 YAML 解析器（只认 `KEY: value` 形式、靠缩进判断块结束），所以：
+
+- `refs:` 里不要用 YAML 的列表式 `- KEY: value` 写法，插件读不到；
+- 值两端的引号会被剥掉，裸值也可以；
+- 文件不存在或不可读时按「没有」处理，不抛异常。
+
+### 三种配置方式
 
 ```powershell
+# 方式一：环境变量（仅当前进程，适合一次性验证）
 $env:DISCOVERY_API_KEY = 'sk-...'   # 仅示例，不要把真实值写进仓库
+```
+
+```yaml
+# 方式二：写进凭据库 refs:（推荐，不落进程环境）
+refs:
+  SYSTEMONE_API_KEY: sk-你的真实key
+```
+
+```yaml
+# 方式三：切网关但复用凭据库里已有的 key —— 显式覆盖 apiKeyEnv
+- id: tool-systemone
+  name: dsh-tool-systemone
+  config:
+    baseURL: https://your-gateway/v1
+    model: intern-decision-4b
+    apiKeyEnv: DISCOVERY_API_KEY
+```
+
+因为密钥是运行时解析的，改了**凭据库**后下一次调用立刻生效，无需重启 `dsh web`；
+而**环境变量**属于 DSH 进程本身，改动后必须重启进程才能被读到。
+
+自查当前解析到哪一级（不打印值）：
+
+```powershell
+$n       = 'DISCOVERY_API_KEY'
+$hitEnv  = [bool][Environment]::GetEnvironmentVariable($n)
+$hitRefs = [bool](Select-String -Path "$env:USERPROFILE\.dsh\.credentials.yaml" -Pattern "^\s+$n\s*:" -Quiet)
+"env={0} refs={1} => {2}" -f $hitEnv, $hitRefs, $(if ($hitEnv) {'环境变量'} elseif ($hitRefs) {'凭据库 refs:'} else {'都没有，调用会报 no API key found'})
 ```
 
 ---
@@ -239,14 +321,16 @@ $env:DISCOVERY_API_KEY = 'sk-...'   # 仅示例，不要把真实值写进仓库
 | `locale/zh.json`、`locale/en.json` | 插件列表里的标题与描述 |
 | `icon.svg` | 插件图标 |
 | `scripts/smoke.mjs` | 冒烟测试：加载插件、检查工具定义与配置 schema，不需要联网 |
+| `scripts/check-version.mjs` | 发布前校验：tag 名必须与 `package.json` 的 version 一致 |
+| `.github/workflows/publish.yml` | 打 tag 自动发布到 npm（OIDC Trusted Publishing） |
 | `package-lock.json` | 依赖锁文件，纳入版本管理 |
 | `node_modules/` | 本地安装产物，**不纳入版本管理**，由 `npm install` 重建 |
 
 冒烟测试：
 
 ```powershell
-npm run smoke
-# 或 node scripts/smoke.mjs
+npm test
+# 或 npm run smoke / node scripts/smoke.mjs
 # registered tool: systemone_judge
 # params required: [ 'state', 'questions' ]
 # presets: [ 'intern-tokenplan', 'system-one-dev', 'local-lmdeploy' ]
@@ -255,7 +339,67 @@ npm run smoke
 
 ---
 
-## 9. 验证状况
+## 9. 发布到 npm（打 tag 自动发）
+
+`.github/workflows/publish.yml` 在推送 `v*` 或 `1.2.3` 形式的 tag 时自动执行：
+**校验 tag 与版本号一致 → `npm ci` → 冒烟测试 → `npm pack --dry-run` → `npm publish --provenance`**。
+
+认证走 **npm Trusted Publishing (OIDC)**，仓库里**不需要配置 `NPM_TOKEN`**。
+
+### 9.1 首次配置（每仓库一次）
+
+1. 在 npmjs.com 打开 `dsh-tool-systemone` 的 **Settings → Trusted Publisher → GitHub Actions**，
+   填：
+
+   | 字段 | 值 |
+   |---|---|
+   | Organization or user | `TwotwoPiggy` |
+   | Repository | `dsh-tool-systemone` |
+   | Workflow filename | `publish.yml` |
+   | Environment | 留空 |
+
+   > 包还没发布时，这个表单叫 **Pending trusted publisher**，可以提前填，同样有效。
+2. 确认工作流里有 `permissions: id-token: write`（本仓库已写好）。缺这一行会在发布时报
+   `OIDC token request failed`。
+
+### 9.2 发布一个版本
+
+```powershell
+# 1) 改版本号（会自动生成一个 local 的 version commit 与 tag，见下）
+npm version patch        # 或 minor / major
+# 2) 推送提交和 tag
+git push --follow-tags
+```
+
+`--follow-tags` 会把 `npm version` 生成的 `v1.0.1` 之类 tag 一起推上去，工作流随即触发。
+
+也可以手动打 tag：
+
+```powershell
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+### 9.3 演练与补发
+
+`workflow_dispatch` 手动触发时默认 **`dry_run: true`**，只跑校验和打包、不真正发布；
+把 `dry_run` 取消勾选才会真发。tag 打错（比如版本号没改）时可以用它急救。
+
+### 9.4 常见失败
+
+| 报错 | 原因 |
+|---|---|
+| `tag vX 与 package.json version Y 不一致` | 忘了改 `package.json` 版本号就打了 tag |
+| `403 ... you do not have permission` | Trusted Publisher 的仓库名/工作流文件名写错 |
+| `OIDC token request failed` | 缺 `id-token: write` 权限，或 npm < 11.5.1 |
+| `EPUBLISHCONFLICT` | 该版本号已存在于 npm，只能升版本 |
+| `provenance: unsupported` | `--provenance` 需要公开仓库 + OIDC；私有仓库请去掉该参数 |
+
+预发布版本（形如 `1.0.0-beta.1`）会被自动以 `--tag next` 发布，不会顶掉 `latest`。
+
+---
+
+## 10. 验证状况
 
 - 依赖经 `npm install` 正规安装（`@deepseek-ai/schemastery@3.18.1` + `cosmokit` + `@standard-schema/spec`）；
 - 模块加载与 `Config` / `PRESETS` 导出已在目标 DSH profile 内验证通过；
@@ -266,6 +410,6 @@ npm run smoke
 
 ---
 
-## 10. 许可
+## 11. 许可
 
-随宿主项目。若无另行说明，按 MIT 处理。
+MIT。

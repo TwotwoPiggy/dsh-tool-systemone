@@ -63,16 +63,32 @@ Switch gateways by changing `preset` on the `tool-systemone` row in the profile'
 
 ```yaml
 - id: tool-systemone
-  name: '@local/dsh-tool-systemone'
+  name: 'dsh-tool-systemone'
   config:
     preset: system-one-dev
     apiKeyEnv: SYSTEMONE_API_KEY
 ```
 
-The key is resolved per call: the named environment variable wins, then the `refs:` block of
-`~/.dsh/.credentials.yaml`. This profile already stores the gateway key there for the
-`discovery` chat provider, so the Intern route needs no additional setup. The plugin never
-persists or copies the secret.
+The key is resolved per call by `resolveApiKey()`, with exactly two sources and no caching:
+
+1. `process.env[apiKeyEnv]`, when set and non-empty;
+2. otherwise the `refs:` block of `~/.dsh/.credentials.yaml`.
+
+`apiKeyEnv` defaults per preset: `DISCOVERY_API_KEY` (intern-tokenplan),
+`SYSTEMONE_API_KEY` (system-one-dev), `LOCAL_DECISION_API_KEY` (local-lmdeploy).
+
+**Only the top-level `refs:` block is read.** The same file also holds a `records:` section of
+encrypted entries (`kind` / `payload` / `secret` / `id` / `token`), which the plugin ignores
+entirely — a key that exists only under `records:` is treated as absent and the call fails with
+`no API key found`. Add a matching `refs:` entry in that case.
+
+Parsing is line-based rather than a YAML load: it matches `^\s+KEY:\s*value$` inside the
+indented block and stops at the first non-indented line. Consequences: a YAML list form
+(`- KEY: value`) is not recognized, surrounding quotes are stripped from the value, and an
+unreadable or missing file is treated as "no key" rather than an error.
+
+The plugin never persists, copies, or logs the secret, so rotating the key only requires
+updating the environment variable or the credential store.
 
 ### Dependencies
 

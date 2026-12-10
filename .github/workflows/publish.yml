@@ -1,0 +1,84 @@
+name: Publish to npm
+
+# 打 tag（v1.2.3 / 1.2.3）即自动校验 + 测试 + 发布到 npm。
+# 认证走 npm Trusted Publishing (OIDC)：不需要 NPM_TOKEN 这个 secret。
+#   前提：在 npmjs.com 该包的 Settings → Trusted Publisher 里配置
+#         Organization or user : TwotwoPiggy
+#         Repository            : dsh-tool-systemone
+#         Workflow filename     : publish.yml
+#         Environment           : （留空）
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+
+  # 手动触发，用于演练或在 tag 打错后补发；默认只做校验不真发。
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只做校验与打包，不真正发布'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write # OIDC 换取 npm 短期凭据，必需
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 故意不传 registry-url：那样 setup-node 会写一行空的
+      # _authToken=${NODE_AUTH_TOKEN}，有几率让 npm 跳过 OIDC 直接报 ENEEDAUTH。
+      # 默认 registry 就是 npmjs，无需声明。
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+
+      # Trusted Publishing 要求 npm >= 11.5.1
+      - name: Ensure npm supports OIDC trusted publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+          node --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify tag matches package.json version
+        run: node scripts/check-version.mjs
+
+      - name: Smoke test
+        run: npm test
+
+      - name: Show what will be published
+        run: npm pack --dry-run
+
+      - name: Publish (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm publish --dry-run
+
+      - name: Publish to npm
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        run: |
+          if [[ "$(node -p "require('./package.json').version")" == *-* ]]; then
+            echo "预发布版本，使用 --tag next"
+            npm publish --access public --provenance --tag next
+          else
+            npm publish --access public --provenance
+          fi
+
+      - name: Summary
+        run: |
+          echo "### Published $(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://www.npmjs.com/package/$(node -p "require('./package.json').name")" >> "$GITHUB_STEP_SUMMARY"
