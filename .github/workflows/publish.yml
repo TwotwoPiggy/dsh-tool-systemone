@@ -24,6 +24,10 @@ on:
         description: '只做校验与打包，不真正发布'
         type: boolean
         default: true
+      deprecate_stage_stub:
+        description: '仅给 0.0.0-stage 占位版本打 deprecate 标记（不动 latest，不发布）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +38,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 一次性维护任务：给分阶段发布留下的 0.0.0-stage 占位版本打上废弃标记。
+  # 独立成一个 job，避免动到上面的发布流程。
+  deprecate-stub:
+    if: github.event_name == 'workflow_dispatch' && inputs.deprecate_stage_stub
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.x'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Deprecate 0.0.0-stage
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          pkg=$(node -p "require('./package.json').name")
+          latest=$(node -p "require('./package.json').version")
+
+          # 只在 latest 已经是正式版本时才标记占位版，避免误伤
+          if [ "$latest" = "0.0.0-stage" ]; then
+            echo "::error::latest 仍是占位版本，先完成正式发布再执行本操作。"
+            exit 1
+          fi
+
+          npm deprecate "$pkg@0.0.0-stage" \
+            "占位版本，由 npm 分阶段发布自动生成，无任何代码。请安装正式版本，例如 $pkg@$latest。"
+
+          echo "### 已标记 $pkg@0.0.0-stage 为 deprecated" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://www.npmjs.com/package/$pkg?activeTab=versions" >> "$GITHUB_STEP_SUMMARY"
+
   publish:
+    # 显式列出 push，不依赖 inputs 在 push 事件下为空的行为
+    if: github.event_name == 'push' || !inputs.deprecate_stage_stub
     runs-on: ubuntu-latest
     steps:
       # 本仓库是 git sha256 对象格式（extensions.objectformat=sha256）。
