@@ -35,13 +35,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # 故意不传 registry-url：那样 setup-node 会写一行空的
       # _authToken=${NODE_AUTH_TOKEN}，有几率让 npm 跳过 OIDC 直接报 ENEEDAUTH。
       # 默认 registry 就是 npmjs，无需声明。
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22.x'
 
