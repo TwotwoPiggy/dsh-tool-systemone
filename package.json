@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-systemone",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "System One 结构化决策工具：调用 intern-decision-4b 返回概率化判断",
   "license": "MIT",
