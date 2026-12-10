@@ -399,7 +399,42 @@ git push --follow-tags
 
 tag 触发工作流后即完成发布。首次发布（`v1.0.0`）同样适用，无需手动 `npm publish`。
 
-### 9A.4 token 失效的典型报错
+### 9A.4 ⚠️ 分阶段发布：CI 发完仍需人工 2FA 审批
+
+**这是最容易踩的坑：`npm publish` 在 CI 里返回成功，包却没过审、没生效。**
+
+npm 的[分阶段发布](https://docs.npmjs.com/staged-publishing)（staged publishing）会把
+自动化流程提交的版本放进审核队列。若此时包**尚不存在**，registry 上会先出现一个占位版本：
+
+```
+0.0.0-stage   ← description: "Temporary package placeholder for staged publishing"
+                stub: true, 只有 2 个文件、300 多字节
+```
+
+也就是说 `dist-tags.latest` 会停在 `0.0.0-stage`，而真正的 `1.0.0` 还躺在队列里。
+**`npm publish` 的退出码是 0**，单看日志会以为发布成功。
+
+> token 的 **Bypass 2FA 不适用于审批环节**。审批必须由维护者本人带 2FA 完成，
+> 这是该机制的立意所在（proof-of-presence）。
+
+审批方式（任选其一，都需要你的 2FA）：
+
+```powershell
+npm login
+npm stage list dsh-tool-systemone      # 拿到 stageId
+npm stage approve <stageId>
+```
+
+或网页：`https://www.npmjs.com/package/dsh-tool-systemone` → **Staged publishes** → Approve。
+
+批准后 `latest` 才会变成 `1.0.0`，此时才算真正可安装。
+
+工作流里的 `Verify the published version actually landed` 步骤专门抓这种假成功：
+它比对 `dist-tags.latest` 与 `package.json` 的版本，发现是 `0.0.0-stage` 就**报错并退出 1**，
+同时在 job summary 里给出审批命令。所以**工作流变红不一定是发布失败**，
+要看它是哪一步红的。
+
+### 9A.5 token 失效的典型报错
 
 | 报错 | 原因 |
 |---|---|
@@ -407,6 +442,7 @@ tag 触发工作流后即完成发布。首次发布（`v1.0.0`）同样适用�
 | `E401 Unauthorized` | token 已过期、被吊销，或粘贴时带了多余空白 |
 | `E403 Forbidden` | token 的 Packages and scopes 未覆盖该包，或只给了 read |
 | `ENEEDAUTH` | Secret 名不是 `NPM_TOKEN`，或 workflow 没把它映射成 `NODE_AUTH_TOKEN` |
+| 工作流绿了但 `latest` 仍是 `0.0.0-stage` | 进入了审核队列，见 9A.4 |
 
 ---
 
@@ -453,6 +489,7 @@ npm trust github dsh-tool-systemone --repo TwotwoPiggy/dsh-tool-systemone --file
 | `E422 ... repository.url` | `package.json` 的 `repository` 缺失或指向别的仓库 |
 | `EPUBLISHCONFLICT` | 该版本号已存在于 npm，只能升版本 |
 | `couldn't find remote ref <sha>`（checkout 步骤） | 本仓库是 sha256 对象格式，`actions/checkout` 必须 ≥ v6.0.3 |
+| `Verify the published version actually landed` 报红：latest 是 `0.0.0-stage` | 发布进了审核队列，需维护者 2FA 审批，见 9A.4 |
 
 预发布版本（形如 `1.0.0-beta.1`）会被自动以 `--tag next` 发布，不会顶掉 `latest`。
 

@@ -123,6 +123,51 @@ jobs:
             npm publish --access public --provenance
           fi
 
+      # npm 的「分阶段发布」会把 CI 提交的版本放进审核队列，registry 上只出现一个
+      # 0.0.0-stage 占位版本，此时 npm publish 仍然返回 0 —— 看起来发布成功，实际没有。
+      # 这一步专门把这种假成功抓出来，并明确告诉维护者要去哪里审批。
+      - name: Verify the published version actually landed
+        run: |
+          pkg=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          sleep 5   # registry 一致性有短暂延迟
+
+          latest=$(curl -s "https://registry.npmjs.org/$pkg" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+                try { const p=JSON.parse(s); console.log(p["dist-tags"]?.latest ?? "MISSING") }
+                catch { console.log("MISSING") }
+              })')
+
+          echo "期望版本: $ver / registry latest: $latest"
+
+          if [ "$latest" = "$ver" ]; then
+            echo "✓ $pkg@$ver 已真正发布到 registry"
+            exit 0
+          fi
+
+          if [ "$latest" = "0.0.0-stage" ]; then
+            {
+              echo "### ⚠️ 发布进入了审核队列，尚未生效"
+              echo ""
+              echo "npm 的分阶段发布（staged publishing）把 \`$pkg@$ver\` 放进了审核队列，"
+              echo "registry 上目前只有占位版本 \`0.0.0-stage\`。"
+              echo ""
+              echo "**需要维护者用 2FA 手动批准**（token 的 bypass 2FA 不适用于审批环节）："
+              echo ""
+              echo '```'
+              echo "npm stage list $pkg"
+              echo "npm stage approve <stageId>"
+              echo '```'
+              echo ""
+              echo "或在网页操作：https://www.npmjs.com/package/$pkg → Staged publishes → Approve"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::发布进入审核队列，需手动 2FA 审批。详见 job summary。"
+            exit 1
+          fi
+
+          echo "::error::registry latest 是 $latest，与期望的 $ver 不符。"
+          exit 1
+
       - name: Summary
         run: |
           echo "### Published $(node -p "require('./package.json').name")@$(node -p "require('./package.json').version")" >> "$GITHUB_STEP_SUMMARY"
