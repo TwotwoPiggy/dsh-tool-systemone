@@ -8,3 +8,6 @@ Thumbs.db
 
 # npm pack 产物
 *.tgz
+
+# 本地 Agent 缓存
+.agent/
